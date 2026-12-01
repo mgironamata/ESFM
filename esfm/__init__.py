@@ -7,6 +7,7 @@
 from esfm.batch import Batch, Metadata
 from esfm.model.esfm import ESFM, ESFMHighRes, ESFMSmall
 from esfm.model.esfm_encoder_only import ESFMEncoder
+from esfm.model.latent_rollout import ESFMLatentRollout
 from esfm.rollout import rollout
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     "Metadata",
     "rollout",
     "ESFMEncoder",
+    "ESFMLatentRollout",
 ]

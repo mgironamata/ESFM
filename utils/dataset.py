@@ -257,10 +257,15 @@ class WeatherBench2Raw(Dataset):
         grid_resolution: float = 0.25,
         lead_time_h: int = 6, # lead time in hours for the forecast task
         with_cache: bool = True, # get indices from cache files
+        num_target_steps: int = 1, # number of consecutive forecast targets returned in y (for roll-out training)
         **kwargs,
     ):
         '''Defining surf_vars, static_vars, atmos_vars will overwrite dict_vars. 
-        variable_name_mapping is ignored since all other datasets must conform to ERA5 convention.'''
+        variable_name_mapping is ignored since all other datasets must conform to ERA5 convention.
+
+        With `num_target_steps=K > 1`, the targets `y_srf`/`y_atmos` contain the K consecutive
+        states t+lead, ..., t+K*lead along the time dimension (instead of a single state), which is
+        what multi-step (e.g. latent) roll-out training needs. `y_time` stays the first target time.'''
         self.name = name
         self.path = path
         self.inds = inds
@@ -277,6 +282,9 @@ class WeatherBench2Raw(Dataset):
         self.dict_ds_extended = dict()
         self.lead_time_h = lead_time_h
         self.with_cache = with_cache
+        self.num_target_steps = int(num_target_steps)
+        if self.num_target_steps < 1:
+            raise ValueError(f"num_target_steps must be >= 1. Got {num_target_steps}.")
         
         if len(self.ds.latitude) == 721:
             self.lat = self.ds.latitude.values[:-1] ## get only 720 out of the 721 latitudes
@@ -338,6 +346,8 @@ class WeatherBench2Raw(Dataset):
         elif self.str_task == 'forecast' and lead_time_h != 0:
             self._prepare_inds_for_forecast(lead_time_h=lead_time_h) ## assumes only forecast task for the dataloader (overwrites length of dataset obj.)
 
+        if self.num_target_steps > 1 and surf_vars is not None and 'co2' in surf_vars:
+            raise NotImplementedError("num_target_steps > 1 is not supported together with the co2 variable.")
         if 'co2' in surf_vars: # must be executed after defining self.lat and self.lon
             self.co2_mapper = ScalarCO2Mapper(co2_path = co2_path,
                                   co2_fullname = d_srf_abr2full['co2'],
@@ -364,6 +374,11 @@ class WeatherBench2Raw(Dataset):
     def __len__(self):
         return self.len_dataobj
     
+    def _ind_pair_key(self, lead_time_h):
+        if self.num_target_steps == 1:
+            return f"{lead_time_h}h_forecast"
+        return f"{lead_time_h}h_forecast_{self.num_target_steps}steps"
+
     def _prepare_inds_for_forecast(self, lead_time_h=6):
         # Determine if this is training or validation data based on time range
         first_time = np.min(self.inds)
@@ -371,14 +386,15 @@ class WeatherBench2Raw(Dataset):
         
         # Create a dataset identifier based on time range
         dataset_id = f"{self.name}_{first_time.astype('datetime64[D]')}_{last_time.astype('datetime64[D]')}"
-        cache_file = os.path.join('utils', f'forecast_pairs_{lead_time_h}h_{dataset_id}_lenInds{(len(self.inds))}.pkl')
+        steps_str = '' if self.num_target_steps == 1 else f'_{self.num_target_steps}steps'
+        cache_file = os.path.join('utils', f'forecast_pairs_{lead_time_h}h{steps_str}_{dataset_id}_lenInds{(len(self.inds))}.pkl')
 
         # Try to load from cache first
         if os.path.exists(cache_file) and self.with_cache:
             try:
                 with open(cache_file, 'rb') as f:
                     self.d_ind_pairs = pickle.load(f)
-                    ind_pair_key = f"{lead_time_h}h_forecast"
+                    ind_pair_key = self._ind_pair_key(lead_time_h)
                     if ind_pair_key in self.d_ind_pairs:
                         self.len_dataobj = len(self.d_ind_pairs[ind_pair_key])
                         return
@@ -390,13 +406,13 @@ class WeatherBench2Raw(Dataset):
         # Compute the indices
         x_t1 = self.inds
         x_t0 = x_t1 - np.timedelta64(lead_time_h, 'h')
-        y_t = x_t1 + np.timedelta64(lead_time_h, 'h')
+        y_ts = [x_t1 + np.timedelta64(k * lead_time_h, 'h') for k in range(1, self.num_target_steps + 1)]
         l_pairs = []
         for i in range(len(x_t1)):
-            if x_t0[i] in self.ds.time and x_t1[i] in self.ds.time and y_t[i] in self.ds.time:
-                l_pairs.append((x_t0[i], x_t1[i], y_t[i]))
+            if x_t0[i] in self.ds.time and x_t1[i] in self.ds.time and all(y_t[i] in self.ds.time for y_t in y_ts):
+                l_pairs.append((x_t0[i], x_t1[i], *(y_t[i] for y_t in y_ts)))
         pairs = tuple(l_pairs)
-        ind_pair_key = f"{lead_time_h}h_forecast"
+        ind_pair_key = self._ind_pair_key(lead_time_h)
         self.d_ind_pairs[ind_pair_key] = pairs
         self.len_dataobj = len(pairs)
         
@@ -421,36 +437,35 @@ class WeatherBench2Raw(Dataset):
         Fast version that uses positional indexing (isel) and minimises the
         number of xarray reads.
         """
-        ind_key = f"{lead_time_h}h_forecast"
+        ind_key = self._ind_pair_key(lead_time_h)
         if ind_key not in self.d_ind_pairs:
             raise ValueError(f"Invalid lead time: {lead_time_h}")
 
-        x_ind0, x_ind1, y_ind = self.d_ind_pairs[ind_key][idx]
+        x_ind0, x_ind1, *y_inds = self.d_ind_pairs[ind_key][idx]
+        y_ind = y_inds[0]
+
+        def _to_pos(time2idx, t):
+            return time2idx[int(t.astype("datetime64[ns]").astype(int))]
 
         d_t_idx = dict()
         if hasattr(self, '_time2idx_extended'):
             for var in self._time2idx_extended.keys():
                 _time2idx = self._time2idx_extended[var]
                 try: 
-                    i0 = _time2idx[int(x_ind0.astype("datetime64[ns]").astype(int))]
-                    i1 = _time2idx[int(x_ind1.astype("datetime64[ns]").astype(int))]
-                    iy = _time2idx[int(y_ind.astype("datetime64[ns]").astype(int))]
+                    i_x_y = [_to_pos(_time2idx, t) for t in (x_ind0, x_ind1, *y_inds)]
                 except KeyError as e:
                     missing_ts = np.datetime_as_string(e.args[0], unit="s")
                     raise KeyError(
                         f"Timestamp {missing_ts} not found in extended dataset for variable {var} after sub-setting."
                     ) from None
-                d_t_idx[var] = [i0, i1, iy]
+                d_t_idx[var] = i_x_y
         try:
-            i0 = self._time2idx[int(x_ind0.astype("datetime64[ns]").astype(int))]
-            i1 = self._time2idx[int(x_ind1.astype("datetime64[ns]").astype(int))]
-            iy = self._time2idx[int(y_ind.astype("datetime64[ns]").astype(int))]
+            t_idx = [_to_pos(self._time2idx, t) for t in (x_ind0, x_ind1, *y_inds)]
         except KeyError as e:
             missing_ts = np.datetime_as_string(e.args[0], unit="s")
             raise KeyError(
                 f"Timestamp {missing_ts} not found in dataset.time after sub-setting."
             ) from None
-        t_idx = [i0, i1, iy]  
                                 
 
         # surface variables - batch load all vars at once 
@@ -467,7 +482,7 @@ class WeatherBench2Raw(Dataset):
         surf_data = np.stack([
             np.asarray(self.surf_vars[abr].isel(time=t_idx_surf[abr]).data)
             for abr in surf_abr_list_without_co2
-        ])  # shape: (N_vars, 3, H, W)
+        ])  # shape: (N_vars, 2 + num_target_steps, H, W)
 
         # Split into x and y dictionaries
         x_srf = {
@@ -475,7 +490,7 @@ class WeatherBench2Raw(Dataset):
             for i, abr in enumerate(surf_abr_list_without_co2) 
         }
         y_srf = {
-            abr: surf_data[i, 2:]   # (1, H, W)
+            abr: surf_data[i, 2:]   # (num_target_steps, H, W)
             for i, abr in enumerate(surf_abr_list_without_co2) 
         }
 
@@ -501,7 +516,7 @@ class WeatherBench2Raw(Dataset):
         atmos_data = np.stack([
             np.asarray(self.atmos_vars[abr].isel(time=t_idx).data)
             for abr in atmos_abr_list
-        ])  # shape: (N_vars, 3, L, H, W)
+        ])  # shape: (N_vars, 2 + num_target_steps, L, H, W)
 
         # Split into x and y dictionaries
         x_atmos = {
@@ -509,7 +524,7 @@ class WeatherBench2Raw(Dataset):
             for i, abr in enumerate(atmos_abr_list)
         }
         y_atmos = {
-            abr: atmos_data[i, 2:]   # (1, L, H, W)
+            abr: atmos_data[i, 2:]   # (num_target_steps, L, H, W)
             for i, abr in enumerate(atmos_abr_list)
         }
         

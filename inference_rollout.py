@@ -57,7 +57,7 @@ sys.argv = [sys.argv[0]] + remaining
 from config import parse_args
 args = parse_args()
 
-from esfm import ESFM, Batch, Metadata, rollout
+from esfm import ESFM, Batch, Metadata, rollout, ESFMLatentRollout
 
 # Import custom modules
 from utils import dataset, validation_utils
@@ -346,6 +346,20 @@ def main():
         num_max_ensembles=args.num_max_ensembles, # maximum number of ensembles
         ensemble_adaln_scale_bias=args.ensemble_adaln_scale_bias,
     )
+    if args.latent_rollout:
+        # Encode once, then roll out in latent space with a stochastic ensemble of
+        # `latent_num_members * latent_decoder_members_per_latent` members. The checkpoint must come
+        # from a run trained with --latent_rollout (it contains both `esfm.*` and `mapper.*` weights).
+        model = ESFMLatentRollout(
+            model,
+            num_members=args.latent_num_members,
+            mapper_depth=args.latent_mapper_depth,
+            mapper_num_heads=args.latent_mapper_num_heads,
+            mapper_mlp_ratio=args.latent_mapper_mlp_ratio,
+            noise_dim=args.latent_noise_dim,
+            stochastic=args.latent_stochastic,
+            decoder_members_per_latent=args.latent_decoder_members_per_latent if args.latent_decoder_members_per_latent > 0 else None,
+        )
 
     # Lightning Module
     class InferenceModule(L.LightningModule):

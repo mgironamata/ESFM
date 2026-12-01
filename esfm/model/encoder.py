@@ -91,7 +91,85 @@ def aggregate_levels(x: torch.Tensor, atmos_latents, level_agg, ) -> torch.Tenso
         x = torch.einsum("blcd->bcld", x)  # (B, C, L, D)
         return x
     
-class Perceiver3DEncoder(nn.Module):
+class _DeterministicEmbeddingsMixin:
+    """Position, scale, lead-time and absolute-time embeddings that the encoders add to the
+    aggregated tokens.
+
+    These embeddings only depend on the grid, the lead time and the valid time of a batch, not on
+    the state itself. Exposing them separately allows latent roll-outs to predict only the
+    state-dependent part ("content") of the encoder output and add the embeddings for the next
+    valid time explicitly.
+    """
+
+    def _get_patch_size(self, batch: Batch) -> int:
+        if self.patch_tokenizer_identifier is None:
+            return self.patch_size
+        return self.patch_tokenizer_identifier.get_patch_size(batch.metadata.grid_resolution)
+
+    def _pos_scale_embedding(self, lat, lon, patch_size, dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns position and scale embeddings, each of shape `(1, 1, L, D)`."""
+        pos_encode, scale_encode = pos_scale_enc(
+            self.embed_dim,
+            lat,
+            lon,
+            patch_size,
+            pos_expansion=pos_expansion,
+            scale_expansion=scale_expansion,
+        )
+        # Encodings are (L, D).
+        pos_encode = self.pos_embed(pos_encode[None, None, :].to(dtype=dtype))
+        scale_encode = self.scale_embed(scale_encode[None, None, :].to(dtype=dtype))
+        return pos_encode, scale_encode
+
+    def _lead_time_embedding(self, lead_time: timedelta, B: int, dtype, device) -> torch.Tensor:
+        """Returns the lead time embedding of shape `(B, D)`."""
+        lead_hours = lead_time.total_seconds() / 3600
+        lead_times = lead_hours * torch.ones(B, dtype=dtype, device=device)
+        lead_time_encode = lead_time_expansion(lead_times, self.embed_dim).to(dtype=dtype)
+        return self.lead_time_embed(lead_time_encode)  # (B, D)
+
+    def _absolute_time_embedding(self, times, dtype, device) -> torch.Tensor:
+        """Returns the absolute time embedding of shape `(B, D)`."""
+        if self.absolute_time_embedding_in_minutes:
+            absolute_times_list = [t.timestamp() / 60 for t in times]  # Times in minutes
+            absolute_times = torch.tensor(absolute_times_list, dtype=torch.float32, device=device)
+            absolute_time_encode = absolute_time_expansion_minutes(absolute_times, self.embed_dim)
+        else:
+            absolute_times_list = [t.timestamp() / 3600 for t in times]  # Times in hours
+            absolute_times = torch.tensor(absolute_times_list, dtype=torch.float32, device=device)
+            absolute_time_encode = absolute_time_expansion(absolute_times, self.embed_dim)
+        return self.absolute_time_embed(absolute_time_encode.to(dtype=dtype))  # (B, D)
+
+    def deterministic_embedding(self, batch: Batch, lead_time: timedelta, dtype=None) -> torch.Tensor:
+        """Sum of all embeddings that `forward` adds on top of the aggregated tokens.
+
+        `forward(batch) == content + deterministic_embedding(batch)` up to floating point
+        round-off (and patch dropout, which is disabled by default).
+
+        Args:
+            batch (:class:`.Batch`): Batch. Only the metadata (grid, valid times, resolution) is
+                used; the batch size is `len(batch.metadata.time)`.
+            lead_time (timedelta): Lead time.
+            dtype (torch.dtype, optional): Data type. Defaults to the dtype of `pos_embed`.
+
+        Returns:
+            torch.Tensor: Embedding of shape `(B, L, D)`, with `L = latent_levels * L_patches`.
+        """
+        dtype = dtype or self.pos_embed.weight.dtype
+        device = self.pos_embed.weight.device
+        B = len(batch.metadata.time)
+        lat, lon = batch.metadata.lat, batch.metadata.lon
+        check_lat_lon_dtype(lat, lon)
+        lat, lon = lat.to(dtype=torch.float32), lon.to(dtype=torch.float32)
+        pos_encode, scale_encode = self._pos_scale_embedding(lat, lon, self._get_patch_size(batch), dtype)
+        pos_scale = (pos_encode + scale_encode).expand(1, self.latent_levels, -1, -1)
+        pos_scale = pos_scale.reshape(1, -1, self.embed_dim)  # (1, C * L, D), same order as forward
+        time_embed = self._lead_time_embedding(lead_time, B, dtype, device)
+        time_embed = time_embed + self._absolute_time_embedding(batch.metadata.time, dtype, device)
+        return pos_scale + time_embed.unsqueeze(1)
+
+
+class Perceiver3DEncoder(_DeterministicEmbeddingsMixin, nn.Module):
     """Multi-scale multi-source multi-variable encoder based on the Perceiver architecture."""
 
     def __init__(
@@ -304,39 +382,18 @@ class Perceiver3DEncoder(nn.Module):
         x = torch.cat((x_surf.unsqueeze(1), x_atmos), dim=1)
 
         # Add position and scale embeddings to the 3D tensor.
-        pos_encode, scale_encode = pos_scale_enc(
-            self.embed_dim,
-            lat,
-            lon,
-            patch_size,
-            pos_expansion=pos_expansion,
-            scale_expansion=scale_expansion,
-        )
-        # Encodings are (L, D).
-        pos_encode = self.pos_embed(pos_encode[None, None, :].to(dtype=dtype))
-        scale_encode = self.scale_embed(scale_encode[None, None, :].to(dtype=dtype))
+        pos_encode, scale_encode = self._pos_scale_embedding(lat, lon, patch_size, dtype)  # (1, 1, L, D)
         x = x + pos_encode + scale_encode
 
         # Flatten the tokens.
         x = x.reshape(B, -1, self.embed_dim)  # (B, C + 1, L, D) to (B, L', D)
 
         # Add lead time embedding.
-        lead_hours = lead_time.total_seconds() / 3600
-        lead_times = lead_hours * torch.ones(B, dtype=dtype, device=x.device)
-        lead_time_encode = lead_time_expansion(lead_times, self.embed_dim).to(dtype=dtype)
-        lead_time_emb = self.lead_time_embed(lead_time_encode)  # (B, D)
+        lead_time_emb = self._lead_time_embedding(lead_time, B, dtype, x.device)  # (B, D)
         x = x + lead_time_emb.unsqueeze(1)  # (B, L', D) + (B, 1, D)
 
         # Add absolute time embedding.
-        if self.absolute_time_embedding_in_minutes:
-            absolute_times_list = [t.timestamp() / 60 for t in batch.metadata.time]  # Times in minutes
-            absolute_times = torch.tensor(absolute_times_list, dtype=torch.float32, device=x.device)
-            absolute_time_encode = absolute_time_expansion_minutes(absolute_times, self.embed_dim)
-        else:
-            absolute_times_list = [t.timestamp() / 3600 for t in batch.metadata.time]  # Times in hours
-            absolute_times = torch.tensor(absolute_times_list, dtype=torch.float32, device=x.device)
-            absolute_time_encode = absolute_time_expansion(absolute_times, self.embed_dim)
-        absolute_time_embed = self.absolute_time_embed(absolute_time_encode.to(dtype=dtype))
+        absolute_time_embed = self._absolute_time_embedding(batch.metadata.time, dtype, x.device)  # (B, D)
         x = x + absolute_time_embed.unsqueeze(1)  # (B, L, D) + (B, 1, D)
 
         x = self.pos_drop(x)
@@ -437,7 +494,7 @@ class AxialAttention(nn.Module):
         
         return output
         
-class Perceiver3DEncoderWithVariableAggregation(nn.Module):
+class Perceiver3DEncoderWithVariableAggregation(_DeterministicEmbeddingsMixin, nn.Module):
     def __init__(
         self, 
         surf_vars: tuple[str, ...],
@@ -783,17 +840,7 @@ class Perceiver3DEncoderWithVariableAggregation(nn.Module):
         x = torch.cat((x_surf, x_atmos), dim=1) if len(surf_vars) > 0 else x_atmos
         
         # Add position and scale embeddings to the 3D tensor.
-        pos_encode, scale_encode = pos_scale_enc(
-            self.embed_dim,
-            lat,
-            lon,
-            patch_size,
-            pos_expansion=pos_expansion,
-            scale_expansion=scale_expansion,
-        )
-        # Encodings are (L, D).
-        pos_encode = self.pos_embed(pos_encode[None, None, :].to(dtype=dtype))
-        scale_encode = self.scale_embed(scale_encode[None, None, :].to(dtype=dtype))
+        pos_encode, scale_encode = self._pos_scale_embedding(lat, lon, patch_size, dtype)  # (1, 1, L, D)
         if self.autocast: #cast back to original dtype
             x = x.to(dtype=self.dtype_dynamic)
         x = x + pos_encode + scale_encode
@@ -802,22 +849,11 @@ class Perceiver3DEncoderWithVariableAggregation(nn.Module):
         x = x.reshape(B, -1, self.embed_dim)  # (B, C + 1, L, D) to (B, L', D)
 
         # Add lead time embedding.
-        lead_hours = lead_time.total_seconds() / 3600
-        lead_times = lead_hours * torch.ones(B, dtype=dtype, device=x.device)
-        lead_time_encode = lead_time_expansion(lead_times, self.embed_dim).to(dtype=dtype)
-        lead_time_emb = self.lead_time_embed(lead_time_encode)  # (B, D)
+        lead_time_emb = self._lead_time_embedding(lead_time, B, dtype, x.device)  # (B, D)
         x = x + lead_time_emb.unsqueeze(1)  # (B, L', D) + (B, 1, D)
 
         # Add absolute time embedding.
-        if self.absolute_time_embedding_in_minutes:
-            absolute_times_list = [t.timestamp() / 60 for t in batch.metadata.time]  # Times in minutes
-            absolute_times = torch.tensor(absolute_times_list, dtype=torch.float32, device=x.device)
-            absolute_time_encode = absolute_time_expansion_minutes(absolute_times, self.embed_dim)
-        else:
-            absolute_times_list = [t.timestamp() / 3600 for t in batch.metadata.time]  # Times in hours
-            absolute_times = torch.tensor(absolute_times_list, dtype=torch.float32, device=x.device)
-            absolute_time_encode = absolute_time_expansion(absolute_times, self.embed_dim)
-        absolute_time_embed = self.absolute_time_embed(absolute_time_encode.to(dtype=dtype))
+        absolute_time_embed = self._absolute_time_embedding(batch.metadata.time, dtype, x.device)  # (B, D)
         x = x + absolute_time_embed.unsqueeze(1)  # (B, L, D) + (B, 1, D)
 
         x = self.pos_drop(x)

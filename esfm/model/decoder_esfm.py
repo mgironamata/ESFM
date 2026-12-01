@@ -242,7 +242,13 @@ class Perceiver3DDecoder(nn.Module):
         batch: Batch,
         patch_res: tuple[int, int, int],
         lead_time: timedelta,
+        num_members: int | None = None,
     ) -> tuple[Batch, Batch, Batch]:  # Returns (mean_batch, std_batch, all_preds_batch)
+        """`num_members` overrides how many decoder ensemble members are drawn in this call
+        (defaults to `self.num_ensemble`). The ensemble FiLM layers are still used whenever the
+        decoder was built with `num_ensemble > 1`, so e.g. `num_members=1` draws a single random
+        member of a trained ensemble decoder."""
+        num_members = self.num_ensemble if num_members is None else num_members
         surf_vars = tuple(batch.surf_vars.keys())
         atmos_vars = tuple(batch.atmos_vars.keys())
         atmos_levels = batch.metadata.atmos_levels
@@ -276,7 +282,7 @@ class Perceiver3DDecoder(nn.Module):
             
         # Create ensemble conditioning vector
         ## Randomly sample self.num_ensemble integers between 0 and self.num_max_ensembles-1 for each batch element. This allows training self.num_max_ensembles ensembles.
-        ensemble_indices = torch.randperm(self.num_max_ensembles, device=x.device)[:self.num_ensemble].sort()[0]
+        ensemble_indices = torch.randperm(self.num_max_ensembles, device=x.device)[:num_members].sort()[0]
         # ensemble_indices = torch.arange(self.num_ensemble, device=x.device) 
         ensemble_embed_surf_ = self.ensemble_embedding_surf(ensemble_indices)  # (E, D)
         ensemble_embed_surf = self.ensemble_cond_mlp_surf(ensemble_embed_surf_)  # (E, D)
@@ -310,7 +316,7 @@ class Perceiver3DDecoder(nn.Module):
 
         if len(surf_vars_output) > 0:
             surf_preds_ensemble = []
-            for i_ens in range(self.num_ensemble):
+            for i_ens in range(num_members):
                 x_ = x[...,:1,:] # (B, (HW), C=1, D)
                 if self.num_ensemble > 1: # use FiLM layer only if num_ensemble > 1
                     x_ = x[...,:1,:].reshape(x.size(0), -1, x.size(-1)) # (B, (HW), C=1, D) -- >(B, L=(HWC), D)
@@ -338,7 +344,7 @@ class Perceiver3DDecoder(nn.Module):
 
         # # Stack ensemble predictions
         atmos_preds_ensemble = []
-        for i_ens in range(self.num_ensemble):
+        for i_ens in range(num_members):
             x_atmos_ = x_atmos
             if self.num_ensemble > 1: # use FiLM layer only if num_ensemble > 1
                 cond_ens = ensemble_embed_atmos[i_ens].unsqueeze(0).expand(B, -1) # (D,) --> (B, D)

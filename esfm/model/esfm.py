@@ -285,10 +285,42 @@ class ESFM(torch.nn.Module):
         Returns:
             :class:`Batch`: Prediction for the batch.
         """
+        batch, timestep, patch_res = self.prepare_batch(batch)
+        x = self.encoder(
+            batch,
+            lead_time=timestep,
+        )
+        x = self.process(x, batch, timestep, patch_res)
+
+        # get all ensemble preds
+        preds = self.decoder(
+            x,
+            batch,
+            lead_time=timestep,
+            patch_res=patch_res,
+        )
+        return self.postprocess(preds, batch, unnormalise=not self.training)
+
+    def prepare_batch(
+        self, batch: Batch, normalise: bool = True
+    ) -> tuple[Batch, timedelta, tuple[int, int, int]]:
+        """Normalise, crop and move a raw batch so that it can be passed to the encoder.
+
+        Args:
+            batch (:class:`Batch`): Raw batch.
+            normalise (bool, optional): Normalise the batch. Set to `False` if the batch is
+                already normalised. Defaults to `True`.
+
+        Returns:
+            tuple[:class:`Batch`, timedelta, tuple[int, int, int]]: The prepared batch (with
+                static variables expanded to `(B, T, H, W)`), the model time step, and the patch
+                resolution `(C, H, W)` of the latent tokens.
+        """
         # Get the first parameter. We'll derive the data type and device from this parameter.
         p = next(self.parameters())
         batch = batch.type(p.dtype)
-        batch = batch.normalise(surf_stats=self.surf_stats)
+        if normalise:
+            batch = batch.normalise(surf_stats=self.surf_stats)
         if hasattr(batch.metadata, 'lead_time_seconds'):
             timestep_seconds = batch.metadata.lead_time_seconds
             if not isinstance(timestep_seconds, (int, float, torch.Tensor)):
@@ -310,7 +342,6 @@ class ESFM(torch.nn.Module):
             patch_size = self.patch_size
         batch = batch.crop(patch_size=patch_size)
         batch = batch.to(p.device)
-        is_global_observation = batch.metadata.is_global_observation
 
         H, W = batch.spatial_shape
         patch_res = (
@@ -326,30 +357,48 @@ class ESFM(torch.nn.Module):
             batch,
             static_vars={k: v[None, None].repeat(B, T, 1, 1) for k, v in batch.static_vars.items()},
         )
+        return batch, timestep, patch_res
 
-        x = self.encoder(
-            batch,
-            lead_time=timestep,
-        )
-        with torch.autocast(device_type="cuda",dtype=torch.bfloat16) if self.autocast else contextlib.nullcontext():    
+    def process(
+        self,
+        x: torch.Tensor,
+        batch: Batch,
+        timestep: timedelta,
+        patch_res: tuple[int, int, int],
+    ) -> torch.Tensor:
+        """Run the backbone (processor) on encoder tokens.
+
+        Args:
+            x (torch.Tensor): Encoder tokens of shape `(B, L, D)`.
+            batch (:class:`Batch`): Prepared batch, used for its metadata.
+            timestep (timedelta): Model time step.
+            patch_res (tuple[int, int, int]): Patch resolution `(C, H, W)`.
+
+        Returns:
+            torch.Tensor: Backbone tokens of shape `(B, L, 2D)`.
+        """
+        with torch.autocast(device_type="cuda",dtype=torch.bfloat16) if self.autocast else contextlib.nullcontext():
             x = self.backbone(
                 x,
                 lead_time=timestep,
                 patch_res=patch_res,
                 rollout_step=batch.metadata.rollout_step,
-                warped=is_global_observation,
+                warped=batch.metadata.is_global_observation,
             )
+        return x
 
-        # get all ensemble preds 
-        preds = self.decoder(
-            x,
-            batch,
-            lead_time=timestep,
-            patch_res=patch_res,
-        )
+    def postprocess(self, preds: Batch, batch: Batch, unnormalise: bool):
+        """Turn the decoder output into `(mean, std, members)` batches.
 
+        Args:
+            preds (:class:`Batch`): Decoder output with variables of shape `(B, E, ...)`.
+            batch (:class:`Batch`): Prepared batch that was passed to the decoder.
+            unnormalise (bool): Unnormalise the predictions.
 
-
+        Returns:
+            tuple[:class:`Batch`, :class:`Batch`, :class:`Batch`]: Ensemble mean, ensemble
+                standard deviation and all ensemble members.
+        """
         # Process each prediction in the ensemble
         # First remove batch and history dimension from static variables
         preds = dataclasses.replace(
@@ -365,7 +414,7 @@ class ESFM(torch.nn.Module):
         )
 
         # Unnormalize all ensemble predictions if not in training mode
-        preds = preds if self.training else preds.unnormalise(surf_stats=self.surf_stats, atmos_levels=batch.metadata.atmos_levels_output)
+        preds = preds.unnormalise(surf_stats=self.surf_stats, atmos_levels=batch.metadata.atmos_levels_output) if unnormalise else preds
 
         # Compute mean and std across ensemble dimension (dim=1)
         mean_surf_vars = {k: v.mean(dim=1) for k, v in preds.surf_vars.items()}  # [B, 1, H, W]

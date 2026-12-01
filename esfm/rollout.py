@@ -11,6 +11,7 @@ import torch
 
 from esfm.batch import Batch
 from esfm.model.esfm import ESFM
+from esfm.model.latent_rollout import ESFMLatentRollout
 
 __all__ = ["rollout"]
 
@@ -36,6 +37,11 @@ def rollout(model: ESFM, batch: Batch, steps: int) -> Generator[Batch, None, Non
     Yields:
         :class:`esfm.batch.Batch`: The prediction after every step.
     """
+    if isinstance(model, ESFMLatentRollout):
+        # Encode once and roll out in latent space with a stochastic ensemble.
+        yield from model.rollout(batch, steps)
+        return
+
     # We will need to concatenate data, so ensure that everything is already of the right form.
     # Use an arbitary parameter of the model to derive the data type and device.
     p = next(model.parameters())

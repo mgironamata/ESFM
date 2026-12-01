@@ -237,6 +237,19 @@ def get_parser():
         help="Instead of the new AdaLN based ensembles, use legacy detokenizer tails as ensembles. [default: False]",
     )
     parser.add_argument("--ensemble_adaln_scale_bias", type=float, default=1.0, help="Scale bias for AdaLN layers.")
+    ## latent roll-out args (see esfm/model/latent_rollout.py)
+    parser.add_argument("--latent_rollout", action=argparse.BooleanOptionalAction, default=False, help="Wrap the ESFM model with a stochastic latent mapper for latent roll-outs. During training, only the mapper is trained by default (see --latent_freeze_base). For multi-step training, set `num_target_steps` > 1 in the dataset config. [default: False]")
+    parser.add_argument("--latent_num_members", type=int, default=4, help="Number of latent ensemble members. [default: 4]")
+    parser.add_argument("--latent_mapper_depth", type=int, default=2, help="Number of blocks in the latent mapper. [default: 2]")
+    parser.add_argument("--latent_mapper_num_heads", type=int, default=8, help="Number of heads in the latent mapper's level attention. [default: 8]")
+    parser.add_argument("--latent_mapper_mlp_ratio", type=float, default=4.0, help="MLP ratio in the latent mapper. [default: 4.0]")
+    parser.add_argument("--latent_noise_dim", type=int, default=32, help="Noise dimension of the latent mapper. [default: 32]")
+    parser.add_argument("--latent_stochastic", action=argparse.BooleanOptionalAction, default=True, help="Inject noise in the latent mapper. [default: True]")
+    parser.add_argument("--latent_decoder_members_per_latent", type=int, default=1, help="Decoder ensemble members drawn per latent member. <= 0 uses all decoder members. [default: 1]")
+    parser.add_argument("--latent_freeze_base", action=argparse.BooleanOptionalAction, default=True, help="Freeze the ESFM encoder, backbone and decoder. [default: True]")
+    parser.add_argument("--latent_loss_weight", type=float, default=1.0, help="Weight of the latent CRPS loss. [default: 1.0]")
+    parser.add_argument("--latent_decoded_loss_weight", type=float, default=1.0, help="Weight of the decoded multi-step loss (requires num_target_steps > 1). [default: 1.0]")
+    parser.add_argument("--latent_crps_alpha", type=float, default=1.0, help="Almost-fair CRPS alpha of the latent loss. [default: 1.0]")
     parser.add_argument(
         "--loss_config_path", 
         default='loss_config.yaml',

@@ -21,7 +21,7 @@ from lightning.pytorch.loggers import WandbLogger
 from lightning.pytorch.strategies import FSDPStrategy, DDPStrategy
 from huggingface_hub import hf_hub_download
 
-from esfm import ESFM, Batch, Metadata
+from esfm import ESFM, Batch, Metadata, ESFMLatentRollout
 
 ## import custom modules
 import yaml
@@ -445,6 +445,25 @@ def main():
     if backbone_act_checkpointing: # checkpointing only necessary for large model.
         model.configure_activation_checkpointing() # recalculates backbone activations on the backprop.
 
+    if args.latent_rollout:
+        # Train a stochastic latent mapper on top of the (by default frozen) pretrained ESFM.
+        model = ESFMLatentRollout(
+            model,
+            num_members=args.latent_num_members,
+            mapper_depth=args.latent_mapper_depth,
+            mapper_num_heads=args.latent_mapper_num_heads,
+            mapper_mlp_ratio=args.latent_mapper_mlp_ratio,
+            noise_dim=args.latent_noise_dim,
+            stochastic=args.latent_stochastic,
+            decoder_members_per_latent=args.latent_decoder_members_per_latent if args.latent_decoder_members_per_latent > 0 else None,
+            freeze_base=args.latent_freeze_base,
+            latent_loss_weight=args.latent_loss_weight,
+            decoded_loss_weight=args.latent_decoded_loss_weight,
+            crps_alpha=args.latent_crps_alpha,
+        )
+        n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        logging.info(f"Latent roll-out training: {n_trainable} trainable parameters.")
+
     ## setup loss function    
     with open(args.loss_config_path, 'r') as file:
         yml_file = yaml.safe_load(file)
@@ -516,7 +535,7 @@ def main():
 
         def configure_optimizers(self):
             optimizer = torch.optim.AdamW(
-                self.parameters(),
+                [p for p in self.parameters() if p.requires_grad],
                 lr=self.learning_rate,  # base_lr = 5e-4
                 weight_decay=self.weight_decay,  # weight decay = 5e-6
                 betas=tuple(args.opt_betas),
@@ -636,16 +655,23 @@ def main():
             if dataset_name in ['station_npz'] or dataset_name.startswith("weather5k") or dataset_name.startswith('station'): # explicitly disabled latitude weighting loss for station data
                 latitude_weight_enabled = False
 
-            # Forward pass
-            batch_pred, batch_std, batch_ens = self.net.forward(batch_obj_x)
-            del batch_obj_x
+            if args.latent_rollout:
+                total_loss, loss_dict = self.net.compute_losses(
+                    batch_obj_x, batch_obj_y, decoded_loss_fn=self.loss_fn, y_normalised=True,
+                    latitude_weight_enabled=latitude_weight_enabled,
+                )
+                del batch_obj_x, batch_obj_y
+            else:
+                # Forward pass
+                batch_pred, batch_std, batch_ens = self.net.forward(batch_obj_x)
+                del batch_obj_x
 
-            # Main task loss
-            task_loss, loss_dict = self.loss_fn(batch_pred, batch_std, batch_ens, batch_obj_y, latitude_weight_enabled=latitude_weight_enabled)
-            del batch_std, batch_ens
-            
-            total_loss = task_loss
-            del batch_pred,batch_obj_y
+                # Main task loss
+                task_loss, loss_dict = self.loss_fn(batch_pred, batch_std, batch_ens, batch_obj_y, latitude_weight_enabled=latitude_weight_enabled)
+                del batch_std, batch_ens
+                
+                total_loss = task_loss
+                del batch_pred,batch_obj_y
                 
             ## detach Tensor items within loss_dict:
             safe_loss_dict = {}
@@ -676,12 +702,24 @@ def main():
         def validation_step(self, val_batch, batch_idx):
             batch_obj_x, batch_obj_y = val_batch
             del val_batch
-            batch_pred, batch_std, batch_ens = self.net.forward(batch_obj_x)
             
             dataset_name = batch_obj_x.metadata.dataset_name
             latitude_weight_enabled = None
             if dataset_name in ['station_npz'] or dataset_name.startswith("weather5k") or dataset_name.startswith('station'): # explicitly disabled latitude weighting loss for station data
                 latitude_weight_enabled = False
+
+            if args.latent_rollout:
+                # Validation targets are not normalised (see collate_fn_val).
+                total_loss, loss_dict = self.net.compute_losses(
+                    batch_obj_x, batch_obj_y, decoded_loss_fn=self.loss_fn, y_normalised=False,
+                    latitude_weight_enabled=latitude_weight_enabled,
+                )
+                loss_dict = {f'{key}_val': value for key, value in loss_dict.items()}
+                loss_dict['loss_val'] = total_loss.detach().item()
+                self.log_dict(loss_dict, batch_size=self.batch_size, sync_dist=True, prog_bar=True)
+                return
+
+            batch_pred, batch_std, batch_ens = self.net.forward(batch_obj_x)
             del batch_obj_x
             
             
